@@ -93,6 +93,43 @@ function parseArgs(argv: string[]): Args {
   };
 }
 
+/**
+ * Warn when `changelog-host` is unset.
+ *
+ * release-please defaults changelog links to https://github.com -- the option
+ * exists for GitHub Enterprise, so the default is reasonable upstream and
+ * ALWAYS WRONG here. The failure is silent and cosmetic-looking: releases cut
+ * fine, and the changelog quietly links every commit to a github.com URL that
+ * either 404s or, worse, resolves to an unrelated repository with the same
+ * owner/name.
+ *
+ * `changelogHost` sits on ReleaserConfig rather than ManifestOptions, so it
+ * cannot be injected as an override from here -- it has to come from the config
+ * file. Hence a warning rather than a silent fix: quietly rewriting a
+ * user's configured host would be worse than telling them.
+ */
+async function warnIfChangelogHostUnset(
+  scm: ForgejoApi,
+  args: Args
+): Promise<void> {
+  try {
+    const config = await scm.getFileJson<{'changelog-host'?: string}>(
+      args.configFile ?? 'release-please-config.json',
+      args.targetBranch
+    );
+    const host = config['changelog-host'];
+    if (!host || host.includes('github.com')) {
+      console.error(
+        `warning: changelog-host is ${host ? `'${host}'` : 'unset'}, so changelog links will point at ` +
+          `github.com rather than ${args.host}. Set "changelog-host": "${args.host}" in your config.`
+      );
+    }
+  } catch {
+    // A config we cannot re-read is not worth failing the release over -- the
+    // Manifest above already parsed it successfully, so this is advisory only.
+  }
+}
+
 async function main(argv: string[]): Promise<number> {
   if (argv.includes('--version')) {
     // The upstream version is the interesting number: it is what determines
@@ -122,6 +159,8 @@ async function main(argv: string[]): Promise<number> {
     args.configFile,
     args.manifestFile
   );
+
+  await warnIfChangelogHostUnset(scm, args);
 
   switch (args.command) {
     case 'release-pr': {
