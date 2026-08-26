@@ -1,0 +1,42 @@
+{
+  "name": "release-pleasejo",
+  "version": "0.0.0",
+  "description": "release-please for Forgejo and Gitea. Not a fork - a second implementation of release-please's Scm interface, so every strategy, plugin and updater comes from upstream.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/amaiko-ai/release-pleasejo.git"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "main": "./build/src/index.js",
+  "types": "./build/src/index.d.ts",
+  "bin": {
+    "release-pleasejo": "./build/src/bin/release-pleasejo.js"
+  },
+  "files": [
+    "build/src",
+    "!build/src/**/*.map"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:integration": "vitest run --config vitest.integration.config.ts",
+    "lint": "eslint . && prettier --check .",
+    "fix": "eslint . --fix && prettier --write ."
+  },
+  "dependencies": {
+    "@google-automations/git-file-utils": "^3.2.0",
+    "release-please": "^17.11.2",
+    "yargs": "^18.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.3.0",
+    "@types/yargs": "^17.0.33",
+    "nock": "^14.0.17",
+    "typescript": "^7.0.2",
+    "vitest": "^4.1.11"
+  }
+}

@@ -1,0 +1,79 @@
+name: release
+
+# release-pleasejo releasing release-pleasejo.
+#
+# This is the dogfood loop and it is deliberately the project's only release
+# mechanism: if the tool cannot cut its own releases on a real Forgejo instance,
+# the project does not work, and that failure should be visible here rather than
+# discovered by someone else.
+#
+# Two verbs, two triggers, mirroring release-please's own split:
+#   push to main          -> release-pr : open or update the release pull request
+#   that PR is merged     -> release    : tag and publish
+#
+# WHY THE SECOND JOB IS NOT `on: push` WITH A MESSAGE GUARD. release-please's
+# own recipe greps the head commit message for 'chore: prepare release', which
+# breaks the moment someone edits a squash title. The merged-pull_request event
+# carries the fact directly, so there is nothing to misspell.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [closed]
+    branches: [main]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  release-pr:
+    # Skip the run triggered by the release commit itself. Without this the job
+    # re-runs against its own merge and does redundant work; it is not harmful
+    # (an unchanged PR body is a no-op upstream) but it burns the single shared
+    # runner on this instance.
+    if: >-
+      github.event_name == 'push' &&
+      !startsWith(github.event.head_commit.message, 'chore: release')
+    runs-on: docker
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: https://data.forgejo.org/actions/setup-node@v5
+        with:
+          node-version: '22'
+      - run: npm ci && npm run build
+      - name: open or update the release PR
+        run: node build/src/bin/release-pleasejo.js release-pr
+        env:
+          FORGEJO_HOST: ${{ github.server_url }}
+          FORGEJO_OWNER: ${{ github.repository_owner }}
+          FORGEJO_REPO: ${{ github.event.repository.name }}
+          # The automatic per-run token. Note it is named GITHUB_TOKEN on both
+          # Forgejo and Gitea -- FORGEJO_TOKEN exists only on Forgejo, so using
+          # it would silently break on Gitea with an empty Authorization header.
+          FORGEJO_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  release:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.merged == true &&
+      startsWith(github.event.pull_request.head.ref, 'release-please--')
+    runs-on: docker
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: https://data.forgejo.org/actions/setup-node@v5
+        with:
+          node-version: '22'
+      - run: npm ci && npm run build
+      - name: tag and publish
+        run: node build/src/bin/release-pleasejo.js release
+        env:
+          FORGEJO_HOST: ${{ github.server_url }}
+          FORGEJO_OWNER: ${{ github.repository_owner }}
+          FORGEJO_REPO: ${{ github.event.repository.name }}
+          FORGEJO_TOKEN: ${{ secrets.GITHUB_TOKEN }}

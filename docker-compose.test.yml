@@ -1,0 +1,114 @@
+# Disposable Forgejo for release-pleasejo integration tests.
+#
+# The whole package is written against assumptions about Forgejo's REST API.
+# This file exists so those assumptions are falsifiable against a real server
+# instead of against nock fixtures that only prove we can mock ourselves.
+#
+#   docker compose -f docker-compose.test.yml up -d --wait
+#   ./test/integration/bootstrap.sh
+#   docker compose -f docker-compose.test.yml down -v     # leaves nothing behind
+#
+# Nothing here is a template for production. It runs with the installer
+# unlocked-then-locked by env var, no mailer, no cron and no Actions, because a
+# test fixture that reaches the network is a test fixture that flakes.
+
+name: release-pleasejo-test
+
+services:
+  forgejo:
+    # Pinned to the current stable release, verified 2026-08-26 against
+    # https://codeberg.org/api/v1/repos/forgejo/forgejo/releases -- v16.0.3,
+    # published 2026-08-20. Digest recorded so a retagged upstream image is
+    # visible as a diff rather than as a mysterious test failure:
+    #   sha256:7c4e1db440be7b2ca685b49d0d7864cdd78e92431f531bf7893659def8200fc5
+    #
+    # Forgejo cuts a release every quarter and v16.0 goes EOL on 2026-10-29
+    # (https://forgejo.org/docs/latest/admin/release-schedule/). The LTS at time
+    # of writing is v15.0.7, supported to 2027-07-15. Both are worth testing:
+    #   FORGEJO_VERSION=15.0.7 docker compose -f docker-compose.test.yml up -d --wait
+    # The API surface this package uses is stable across the two, but that is a
+    # claim the integration suite should keep re-proving, not a promise.
+    image: codeberg.org/forgejo/forgejo:${FORGEJO_VERSION:-16.0.3}
+    container_name: release-pleasejo-forgejo
+    restart: "no"
+
+    environment:
+      USER_UID: "1000"
+      USER_GID: "1000"
+
+      # SQLite keeps this to one container with no external dependency. The
+      # fixture repo is a handful of commits; there is no load to justify
+      # Postgres, and a second service is a second thing that can fail to come
+      # up in CI.
+      FORGEJO__database__DB_TYPE: sqlite3
+      # Must live under /data/gitea, not /data. The image's entrypoint chowns
+      # /data/gitea to USER_UID but leaves /data itself root-owned 0755, so a
+      # path directly in /data fails as "unable to open database file: no such
+      # file or directory" -- a permission error wearing a missing-file
+      # costume. Verified against 16.0.3; the container exits 0 after ten
+      # retries, so `up --wait` reports success on a dead server.
+      FORGEJO__database__PATH: /data/gitea/forgejo.db
+
+      # Skip the web installer. Without this the first request redirects to
+      # /install and every API call returns HTML, which surfaces as a JSON
+      # parse error three layers deep in the client.
+      FORGEJO__security__INSTALL_LOCK: "true"
+
+      # ROOT_URL must match the *published* port, not the internal one: Forgejo
+      # builds clone URLs and API `url` fields from it, and bootstrap.sh pushes
+      # to what the API hands back. Get this wrong and the push 404s against a
+      # port nothing is listening on.
+      FORGEJO__server__DOMAIN: localhost
+      FORGEJO__server__HTTP_PORT: "3000"
+      FORGEJO__server__ROOT_URL: http://localhost:${FORGEJO_HTTP_PORT:-3939}/
+
+      # We push over HTTP with a token. This drops SSH clone URLs from API
+      # responses so no fixture can accidentally depend on one. It does NOT
+      # stop the container's sshd: /etc/s6/openssh/run in this image starts it
+      # unconditionally. Harmless here only because port 22 is not published.
+      FORGEJO__server__DISABLE_SSH: "true"
+
+      # release-please assumes `main`. Forgejo's own default is `main` too, but
+      # pinning it means a future upstream change to that default does not
+      # quietly retarget every fixture.
+      FORGEJO__repository__DEFAULT_BRANCH: main
+
+      # Nothing in the test fixture should touch the outside world.
+      FORGEJO__service__DISABLE_REGISTRATION: "true"
+      FORGEJO__mailer__ENABLED: "false"
+      FORGEJO__cron__ENABLED: "false"
+      FORGEJO__actions__ENABLED: "false"
+      FORGEJO__federation__ENABLED: "false"
+
+      # Forgejo's default page size is 30 and its hard cap is 50. The client's
+      # pagination code exists specifically because of that clamp, so leave the
+      # defaults alone -- raising them here would hide the bug the code guards
+      # against. Stated explicitly so nobody "helpfully" tunes it later.
+      FORGEJO__api__DEFAULT_PAGING_NUM: "30"
+      FORGEJO__api__MAX_RESPONSE_ITEMS: "50"
+
+      FORGEJO__log__LEVEL: warn
+
+    ports:
+      # Non-default host port: 3000 is the busiest port in local development
+      # (Forgejo's own default, plus every Node dev server ever written).
+      - "${FORGEJO_HTTP_PORT:-3939}:3000"
+
+    volumes:
+      # A named volume, not a bind mount: Forgejo chowns its data tree, and a
+      # bind mount would leave root-owned directories in the working tree that
+      # a plain `git clean` cannot remove. `down -v` disposes of this cleanly.
+      - forgejo-data:/data
+
+    healthcheck:
+      # /api/healthz is Forgejo's real readiness endpoint -- it reports on the
+      # database and cache, not merely on the listener being open. curl is
+      # present in the image (verified in 16.0.3), so no extra layer is needed.
+      test: ["CMD", "curl", "--fail", "--silent", "http://localhost:3000/api/healthz"]
+      interval: 2s
+      timeout: 3s
+      retries: 45
+      start_period: 5s
+
+volumes:
+  forgejo-data:
