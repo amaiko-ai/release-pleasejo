@@ -1,0 +1,28 @@
+name: release-please
+
+# This repository lives on GitHub, so it releases itself with upstream
+# release-please rather than with release-pleasejo.
+#
+# That is not irony, it is the point: release-pleasejo is a second Scm
+# implementation for a forge this repository is not hosted on. Using the
+# upstream tool here keeps the dependency honest -- if their behaviour and ours
+# ever diverge, the divergence shows up as a diff between this repo's releases
+# and the ones release-pleasejo cuts elsewhere, rather than being hidden by
+# both sides running the same code.
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  release-please:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: googleapis/release-please-action@v4
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
