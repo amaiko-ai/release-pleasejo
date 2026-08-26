@@ -94,13 +94,99 @@ import {ForgejoClient, ForgejoNotFoundError} from './client';
  * `pushQueue.Push(opts)` (`push.go:73`) — so simply reopening afterwards races
  * a close that has not landed yet. Instead:
  *
- *   DELETE the branch -> poll until the PR is OBSERVED closed (that is the
- *   synchronisation point: the queued del-ref has now been processed) ->
- *   reopen it -> recreate the branch.
+ *   make sure the PR is OPEN -> DELETE the branch -> poll until the PR is
+ *   OBSERVED closed (that is the synchronisation point: the queued del-ref has
+ *   now been processed) -> reopen it -> recreate the branch.
  *
  * The recreate's new-ref push then finds an OPEN pull request, so
  * `refs/pull/N/head` moves with it. Verified end to end on 15.0.7: the naive
  * order leaves the PR head ref one release behind, this order does not.
+ *
+ * That first step is not padding, and the next two sections are why.
+ *
+ * ---------------------------------------------------------------------------
+ * THE RELEASE PR HAS TO BE OPEN WHILE THE PUSH IS PROCESSED — ON BOTH PATHS
+ * ---------------------------------------------------------------------------
+ *
+ * `refs/pull/N/head` is not maintained by the ref update itself. It is written
+ * by `PushToBaseRepo` (`services/pull/pull.go:318`, a force push of the head
+ * BRANCH's current tip), reached from `pushUpdates` -> `AddTestPullRequestTask`
+ * -> `TestPullRequest` (`services/repository/push.go:171-173`,
+ * `services/pull/pull.go:298-318`), and the pull requests that task can see
+ * come from `GetUnmergedPullRequestsByHeadInfoMax`, whose WHERE clause pins
+ * `issue.is_closed = false` (`models/issues/pull_list.go:71`).
+ *
+ * push.go:171 guards on `!opts.IsDelRef()`, so this covers EVERY push that is
+ * not a deletion — the primary path's force-push exactly as much as the
+ * fallback's recreate. A release pull request that is CLOSED when its push is
+ * processed is skipped, its head ref stays where it was, and reopening
+ * afterwards repairs nothing (`services/issue/status.go` flips a flag and
+ * notifies; there is no recomputation).
+ *
+ * release-please updates CLOSED release pull requests as a first-class flow,
+ * not an edge case: `manifest.ts` `createPullRequests` collects snoozed release
+ * PRs by iterating state CLOSED for the `autorelease: snooze` label
+ * (`findSnoozedReleasePullRequests`) and hands them to `updatePullRequest`
+ * through `maybeUpdateSnoozedPullRequest`. A closed PR is therefore an
+ * ordinary input here, and both paths have to survive it.
+ *
+ * Measured on 16.0.3, updating a snoozed release PR, "the head ref followed
+ * the branch within 15s" — BEFORE this was handled: fallback path 1/3 rounds,
+ * primary path 2/3 rounds, and 0/3 on both once a few seconds of latency land
+ * in the wrong place. It is a RACE between the push queue and the
+ * `state: 'open'` PATCH at the end of updatePullRequest, not a clean break,
+ * which is worse: it passes most of the time. AFTER: 5/5 on every path, with
+ * and without injected latency.
+ *
+ * Hence: whenever this file knows the release PR's number and it is closed, it
+ * is reopened BEFORE anything is pushed. That is not a state change this file
+ * invents. `updatePullRequest` — the only caller that can see a closed PR —
+ * finishes with `state: 'open'` on its own PATCH, upstream parity with
+ * `github-api.ts` (`octokit.pulls.update({…, state: 'open'})`), after which
+ * `maybeUpdateSnoozedPullRequest` strips the snooze label: release-please's
+ * intent for that pull request is "open it again". The reopen only happens
+ * earlier in the same call. `createPullRequest` never passes a closed pull
+ * request at all, because `findOpenPullRequest` is its only source of one.
+ *
+ * ---------------------------------------------------------------------------
+ * WHAT PROVES THE QUEUED del-ref LANDED, AND WHAT ONLY LOOKS LIKE IT
+ * ---------------------------------------------------------------------------
+ *
+ * Three candidate synchronisation points for the fallback's queued close. Two
+ * are worthless, and both were measured rather than reasoned about:
+ *
+ *   - THE BRANCH GOING 404. `DeleteBranch` removes the git ref and marks the
+ *     DB row inside one transaction (`services/repository/branch.go:450-462`)
+ *     and only THEN queues the del-ref (:467). On 16.0.3 the branch reads 404
+ *     at t+0ms after the DELETE returns while the PR is still open until
+ *     t+600ms. It proves the API call ran, nothing about the queue.
+ *   - THE PR's `updated_at` ADVANCING. `CloseBranchPulls` selects through
+ *     `GetUnmergedPullRequestsByHeadInfo`, `issue.is_closed = false`
+ *     (`services/pull/pull.go:527-529`, `models/issues/pull_list.go:80`), so
+ *     an ALREADY-closed PR is never in its result set and nothing about it is
+ *     touched at all. Measured: `updated_at` unchanged 12s after deleting the
+ *     branch of a closed PR.
+ *   - THE PR BEING OBSERVED TO GO closed. Real — but only for a PR that was
+ *     OPEN when the DELETE was issued, which is precisely what the reopen
+ *     above guarantees. For one that was already closed the condition is
+ *     satisfied for free by state predating the delete, on the very first GET;
+ *     this file used to reopen right there, the queued close landed
+ *     afterwards, and the recreate then pushed against a closed PR.
+ *
+ * And since the queue has no bounded delay, ordering alone is not something to
+ * bet a release on. So the OUTCOME is verified rather than assumed: after the
+ * rebuild, read the branch's head sha and poll `GET /git/refs/pull/N/head`
+ * until it matches. If the ref does not follow — or the PR is observed closed
+ * while waiting, which is conclusive, since a closed PR can no longer be
+ * selected by pull_list.go:71 — the push is redone with the PR reopened first,
+ * and after REF_REPAIR_ATTEMPTS the run FAILS rather than hand a human a
+ * release PR showing the previous release's diff.
+ *
+ * `GET /pulls/N`'s `head.sha` is NOT that check. When the head branch exists
+ * it is read from the BRANCH (`services/convert/pull.go:221-229`), so it
+ * tracks the rebuild and reads correct while `refs/pull/N/head` — what the web
+ * PR view actually diffs — is a release behind. Verified live on 16.0.3:
+ * branch cded4270, `head.sha` cded4270, `refs/pull/3/head` 5269c1d5.
  *
  * ---------------------------------------------------------------------------
  * TWO MORE FORGEJO SHAPES THIS FILE HAS TO GET RIGHT
@@ -178,6 +264,22 @@ const DEFAULT_LABEL_COLOR = '#ededed';
 const CLOSE_WAIT_MS = 30_000;
 const CLOSE_POLL_MS = 500;
 
+/**
+ * How long to wait for `refs/pull/N/head` to catch up with the rebuilt branch,
+ * and how many times to redo the push if it has not.
+ *
+ * This is a verification budget, not a guess at queue latency: the queue that
+ * moves the ref has no bounded delay (`pushQueue.Push`,
+ * `services/repository/push.go:73`), which is exactly why the outcome is
+ * checked instead of waited out. On 16.0.3 the ref follows within 20-1100ms,
+ * so the budget is only ever spent in full when something is genuinely wrong,
+ * and the poll gives up early the moment the PR is seen closed — a state in
+ * which the ref provably cannot move (`models/issues/pull_list.go:71`).
+ */
+const REF_WAIT_MS = 30_000;
+const REF_POLL_MS = 500;
+const REF_REPAIR_ATTEMPTS = 2;
+
 interface ForgejoLabel {
   id: number;
   name: string;
@@ -204,6 +306,29 @@ interface ForgejoPullRequest {
   head: ForgejoBranchInfo;
   base: ForgejoBranchInfo;
   labels: ForgejoLabel[] | null;
+}
+
+/** `GET /repos/{o}/{r}/branches/{name}`, trimmed to what this file reads. */
+interface ForgejoBranch {
+  name: string;
+  commit?: {id?: string};
+}
+
+/**
+ * One entry of `GET /repos/{o}/{r}/git/refs/{ref}`.
+ *
+ * The handler answers with a bare OBJECT when exactly one ref matches the
+ * filter and an ARRAY otherwise (`routers/api/v1/repo/git_ref.go`
+ * getGitRefsInternal), and in practice it is the array: the exact-match
+ * shortcut compares the ref name against the raw path parameter, while the
+ * lookup itself runs with `refs/` prepended to that parameter
+ * (`routers/api/v1/utils/git.go:52-61`), so the two never compare equal.
+ * Verified on 16.0.3: `/git/refs/pull/2/head` -> a one-element array. Both
+ * shapes are handled because that mismatch is a bug upstream may fix.
+ */
+interface ForgejoGitRef {
+  ref: string;
+  object?: {sha?: string};
 }
 
 interface ForgejoContents {
@@ -275,7 +400,10 @@ export async function createPullRequest(
     targetBranch,
     files,
     message,
-    existing
+    // `open: true` is a fact, not an assumption: findOpenPullRequest filters on
+    // state and re-checks it client side. This path therefore never reopens a
+    // pull request somebody deliberately closed — it cannot see one.
+    existing === undefined ? undefined : {number: existing, open: true}
   );
 
   let number: number;
@@ -331,10 +459,12 @@ export async function updatePullRequest(
   assertNoFork(options?.fork);
 
   // Read the pull request BEFORE writing anything. Two things depend on it:
-  // the fallback branch rebuild has to know whether the PR was open when we
-  // started (see rebuildBranchFromBase), and the title below has to preserve
-  // its CURRENT draft state, which on Forgejo is not a flag sitting safely out
-  // of band — it is the title prefix this function is about to overwrite.
+  // the branch rebuild has to know whether the PR was open when we started — a
+  // closed one has to be reopened before its push, on BOTH paths, and the
+  // fallback additionally needs the open -> closed transition to synchronise on
+  // (see rebuildBranchFromBase) — and the title below has to preserve its
+  // CURRENT draft state, which on Forgejo is not a flag sitting safely out of
+  // band — it is the title prefix this function is about to overwrite.
   const {data: current} = await client.request<ForgejoPullRequest>(
     'GET',
     client.repoUrl(`/pulls/${number}`)
@@ -362,7 +492,12 @@ export async function updatePullRequest(
       targetBranch,
       files,
       message,
-      current.state === 'open' ? number : undefined
+      // A CLOSED release PR is release-please's snoozed-PR flow, not an
+      // anomaly (manifest.ts findSnoozedReleasePullRequests -> here), and it
+      // has to be passed along WITH its state rather than dropped: dropping it
+      // is what left the rebuild pushing against a closed pull request, whose
+      // head ref then never moved. The PATCH below reopens it either way.
+      {number, open: current.state === 'open'}
     );
   }
 
@@ -582,19 +717,49 @@ async function getFileOnBranch(
 // branch handling
 // ---------------------------------------------------------------------------
 
+/** The body of the one POST that rebuilds a release branch. */
+interface RebuildCommitBody {
+  branch: string;
+  new_branch: string;
+  force_overwrite_new_branch: boolean;
+  message: string;
+  files: ForgejoFileOperation[];
+}
+
+/**
+ * The release pull request a rebuild has to carry across its push, if this run
+ * knows of one.
+ *
+ * `open` is its state as the CALLER observed it, and it is load-bearing twice
+ * over (see the header):
+ *
+ *   - a push moves `refs/pull/N/head` only while the PR is open
+ *     (`models/issues/pull_list.go:71`), so a closed one is reopened first;
+ *   - the fallback's synchronisation point — observing the forge close the PR
+ *     — is satisfied for free, on the very first GET, by a PR that was already
+ *     closed, which is how the head ref used to end up a release behind.
+ *
+ * Only `updatePullRequest` may pass `open: false`, and it may because it ends
+ * with `state: 'open'` on its own PATCH (upstream parity, `github-api.ts`
+ * `octokit.pulls.update({…, state: 'open'})`) and release-please then strips
+ * the snooze label: that pull request was going to end the call open
+ * regardless, so this moves the reopen earlier rather than deciding anything
+ * on its own. `createPullRequest` sources its number from
+ * `findOpenPullRequest` and so cannot reach a closed pull request at all.
+ */
+interface RebuildPullRequest {
+  number: number;
+  open: boolean;
+}
+
 /**
  * Rebuild `branchName` from `baseBranch` and write every file in one commit —
  * upstream's force-push, expressed with the only write API Forgejo has.
  *
- * `openPullRequest` is the number of the release pull request IF it was open
- * when this run started, and undefined otherwise. It is used only by the
- * fallback path, which has to reopen a PR the forge closes on it. Passing a
- * number that was already closed would make the fallback reopen too early and
- * lose the race it exists to win, so callers must not guess.
- *
  * See the header comment for the full reasoning; the short version is that
- * `force_overwrite_new_branch` does this atomically on Forgejo >= 16.0.0, and
- * every older server needs the careful ordering in `reopenAfterDelete`.
+ * `force_overwrite_new_branch` does this atomically on Forgejo >= 16.0.0,
+ * every older server needs the careful ordering in `reopenAfterDelete`, and
+ * BOTH need the release pull request to be open while the push is processed.
  */
 async function rebuildBranchFromBase(
   client: ForgejoClient,
@@ -602,12 +767,12 @@ async function rebuildBranchFromBase(
   baseBranch: string,
   files: ForgejoFileOperation[],
   message: string,
-  openPullRequest: number | undefined
+  pullRequest: RebuildPullRequest | undefined
 ): Promise<void> {
   // `branch` is what the commit is based on, `new_branch` is where it lands —
   // so the tree starts as an exact copy of base and the `sha` values collected
   // from base are the ones update.go compares against.
-  const body = {
+  const body: RebuildCommitBody = {
     branch: baseBranch,
     new_branch: branchName,
     force_overwrite_new_branch: true,
@@ -615,6 +780,45 @@ async function rebuildBranchFromBase(
     files,
   };
 
+  // BEFORE anything is pushed. `pushUpdates` hands every non-deleting push to
+  // `AddTestPullRequestTask` (`services/repository/push.go:171-173`) and the
+  // pull requests it can act on exclude closed ones
+  // (`services/pull/pull.go:309` -> `models/issues/pull_list.go:71`), so a
+  // push against a closed release PR leaves `refs/pull/N/head` where it was
+  // and no later reopen recomputes it. This applies to the force-push below
+  // just as much as to the fallback's recreate — the primary path is not
+  // exempt, it merely has no delete of its own to blame.
+  if (pullRequest !== undefined && !pullRequest.open) {
+    await reopenPullRequest(client, pullRequest.number);
+  }
+
+  await pushRebuiltBranch(client, branchName, body, pullRequest?.number);
+
+  if (pullRequest !== undefined) {
+    await ensurePullRefFollowedBranch(
+      client,
+      branchName,
+      body,
+      pullRequest.number
+    );
+  }
+}
+
+/**
+ * The push itself: one force-push if the server honours the flag, otherwise
+ * the ordered delete-and-recreate.
+ *
+ * `openPullRequest` is the release PR's number and it must be OPEN by now —
+ * `rebuildBranchFromBase` reopens it first — because the wait in
+ * `reopenAfterDelete` is an observation of the open -> closed transition and
+ * has nothing to observe otherwise.
+ */
+async function pushRebuiltBranch(
+  client: ForgejoClient,
+  branchName: string,
+  body: RebuildCommitBody,
+  openPullRequest: number | undefined
+): Promise<void> {
   try {
     await client.request('POST', client.repoUrl('/contents'), body);
     return;
@@ -632,6 +836,173 @@ async function rebuildBranchFromBase(
     await reopenAfterDelete(client, openPullRequest);
   }
   await client.request('POST', client.repoUrl('/contents'), body);
+}
+
+/**
+ * Verify the thing that actually matters, and repair it if it is wrong.
+ *
+ * Everything above is ordering, and ordering is a bet on a queue with no
+ * bounded delay (`pushQueue.Push`, `services/repository/push.go:73`). What a
+ * human is finally shown is `refs/pull/N/head` — the web PR view diffs
+ * `pr.GetGitRefName()` — so that ref is read back and compared against the
+ * branch this run just built. If it did not follow, the push is redone with
+ * the PR reopened first, which is the one repair available: `PushToBaseRepo`
+ * (`services/pull/pull.go:318`) force-pushes the head branch's CURRENT tip, so
+ * a late push converges on the same commit rather than compounding.
+ *
+ * Failing loudly at the end is deliberate. A release PR whose head ref lags
+ * its branch is not a degraded result, it is a wrong one: it shows the
+ * previous release's diff and commit list to whoever is asked to merge it,
+ * with nothing anywhere to say so. The branch itself is correct at that point,
+ * so a re-run repairs it.
+ */
+async function ensurePullRefFollowedBranch(
+  client: ForgejoClient,
+  branchName: string,
+  body: RebuildCommitBody,
+  number: number
+): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    const branchHead = await branchHeadSha(client, branchName);
+    // No branch at all means the rebuild did not land, and the POST that
+    // failed to land it would have thrown. Nothing to compare against.
+    if (branchHead === undefined) return;
+
+    const observed = await waitForPullRef(client, number, branchHead);
+    // 'moved' is the good case; 'unreadable' means this server does not expose
+    // the pull ref through the git-refs endpoint, so there is nothing to
+    // verify with and the ordering above has to stand on its own. Neither is a
+    // reason to touch the pull request again.
+    if (observed !== 'stale') return;
+
+    if (attempt >= REF_REPAIR_ATTEMPTS) {
+      const stuckAt = await pullHeadRefSha(client, number);
+      throw new Error(
+        `refs/pull/${number}/head is at ${stuckAt ?? 'an unreadable commit'} ` +
+          `but ${branchName} was rebuilt to ${branchHead}: this Forgejo did ` +
+          `not move the pull request's head ref within ${REF_WAIT_MS}ms, ` +
+          `across ${REF_REPAIR_ATTEMPTS + 1} attempts. The release branch is ` +
+          'correct; the pull request would show the PREVIOUS release, so ' +
+          'this run fails instead. Re-running rebuilds and usually repairs it'
+      );
+    }
+
+    // A close queued by the fallback's DELETE can still land after the
+    // recreate on a slow queue, which re-closes the PR and makes the recreate
+    // push a no-op for the ref. Reopen and push again.
+    await reopenPullRequest(client, number);
+    await pushRebuiltBranch(client, branchName, body, number);
+  }
+}
+
+type PullRefObservation = 'moved' | 'stale' | 'unreadable';
+
+/**
+ * Poll `refs/pull/N/head` until it reaches `expected`.
+ *
+ * Two early exits, both meaningful. A pull request observed CLOSED while
+ * waiting is conclusive rather than merely discouraging: `TestPullRequest`
+ * cannot select it (`models/issues/pull_list.go:71`), so the ref will not move
+ * on its own however long this waits. And a ref that does not read AT ALL is
+ * reported as unverifiable straight away rather than waited out: an existing
+ * pull request always has a `refs/pull/N/head` — it is written when the PR is
+ * opened, and deleting the head branch does not remove it, since it lives in
+ * the BASE repository — so a 404 here says this instance will not serve pull
+ * refs, not that this one is late. Spending the full budget on that would tax
+ * every release PR on such a server for an answer that will not change.
+ */
+async function waitForPullRef(
+  client: ForgejoClient,
+  number: number,
+  expected: string
+): Promise<PullRefObservation> {
+  const deadline = Date.now() + REF_WAIT_MS;
+  for (;;) {
+    const sha = await pullHeadRefSha(client, number);
+    if (sha === undefined) return 'unreadable';
+    if (sha === expected) return 'moved';
+    if ((await pullRequestState(client, number)) === 'closed') return 'stale';
+    if (Date.now() >= deadline) return 'stale';
+    await sleep(REF_POLL_MS);
+  }
+}
+
+/** The head commit of a branch, or undefined if the branch is gone. */
+async function branchHeadSha(
+  client: ForgejoClient,
+  branchName: string
+): Promise<string | undefined> {
+  try {
+    const {data} = await client.request<ForgejoBranch>(
+      'GET',
+      client.repoUrl(`/branches/${encodePath(branchName)}`),
+      undefined,
+      {allow404: true}
+    );
+    return data?.commit?.id;
+  } catch (err) {
+    if (err instanceof ForgejoNotFoundError) return undefined;
+    throw err;
+  }
+}
+
+/**
+ * The commit `refs/pull/N/head` points at, or undefined if this server will
+ * not tell us.
+ *
+ * The git-data READ API is registered on both forges (`routers/api/v1/api.go`
+ * `m.Get` under `/git`), and pull refs are ordinary refs to it — the handler
+ * filters the ref list by prefix and does not special-case `refs/pull`
+ * (`routers/api/v1/utils/git.go:52-61`). A 404 therefore means "no such ref
+ * here", which is why the caller treats it as unverifiable rather than as a
+ * mismatch.
+ */
+async function pullHeadRefSha(
+  client: ForgejoClient,
+  number: number
+): Promise<string | undefined> {
+  const ref = `refs/pull/${number}/head`;
+  try {
+    const {data} = await client.request<ForgejoGitRef | ForgejoGitRef[]>(
+      'GET',
+      client.repoUrl(`/git/${ref}`),
+      undefined,
+      {allow404: true}
+    );
+    const refs = Array.isArray(data) ? data : data ? [data] : [];
+    return refs.find(entry => entry.ref === ref)?.object?.sha;
+  } catch (err) {
+    if (err instanceof ForgejoNotFoundError) return undefined;
+    throw err;
+  }
+}
+
+async function pullRequestState(
+  client: ForgejoClient,
+  number: number
+): Promise<string> {
+  const {data} = await client.request<ForgejoPullRequest>(
+    'GET',
+    client.repoUrl(`/pulls/${number}`)
+  );
+  return data.state;
+}
+
+/**
+ * Reopen a release pull request.
+ *
+ * Forgejo takes this on the ISSUE-shaped fields of the PR edit endpoint
+ * (`routers/api/v1/repo/pull.go` EditPullRequest -> `issue_service`
+ * `ChangeStatus`) and it is synchronous, unlike the close the push queue
+ * performs — which is the asymmetry every ordering decision here turns on.
+ */
+async function reopenPullRequest(
+  client: ForgejoClient,
+  number: number
+): Promise<void> {
+  await client.request('PATCH', client.repoUrl(`/pulls/${number}`), {
+    state: 'open',
+  });
 }
 
 /**
@@ -668,10 +1039,23 @@ function isBranchAlreadyExists(err: unknown): boolean {
  * closed PR and skips it. Observing the close is the only synchronisation
  * point the API offers.
  *
+ * THE PULL REQUEST MUST HAVE BEEN OPEN WHEN THE DELETE WAS ISSUED. What is
+ * being observed is the open -> closed TRANSITION; a PR that was already
+ * closed satisfies `state === 'closed'` on the first GET out of state that
+ * predates the delete entirely, and this returns having proved nothing — the
+ * queued close then lands after the reopen and the recreate pushes against a
+ * closed PR. `rebuildBranchFromBase` guarantees the precondition by reopening
+ * first, and there is no weaker signal to fall back on: an already-closed PR
+ * is not even selected by `CloseBranchPulls`
+ * (`GetUnmergedPullRequestsByHeadInfo`, `issue.is_closed = false`,
+ * `models/issues/pull_list.go:80`), so the forge never touches it and not even
+ * its `updated_at` moves — measured, 12s after the delete, on 16.0.3.
+ *
  * Overshooting the budget is NOT an error. If the PR is never closed the
  * caller's next step — recreating the branch — is exactly right, because an
  * open PR is what the new-ref push needs. Timing out therefore means "this
- * forge did not close it", which is the good case.
+ * forge did not close it", which is the good case; and if it merely means "not
+ * yet", `ensurePullRefFollowedBranch` is what catches the late close.
  */
 async function reopenAfterDelete(
   client: ForgejoClient,
@@ -679,14 +1063,8 @@ async function reopenAfterDelete(
 ): Promise<void> {
   const deadline = Date.now() + CLOSE_WAIT_MS;
   for (;;) {
-    const {data} = await client.request<ForgejoPullRequest>(
-      'GET',
-      client.repoUrl(`/pulls/${number}`)
-    );
-    if (data.state === 'closed') {
-      await client.request('PATCH', client.repoUrl(`/pulls/${number}`), {
-        state: 'open',
-      });
+    if ((await pullRequestState(client, number)) === 'closed') {
+      await reopenPullRequest(client, number);
       return;
     }
     if (Date.now() >= deadline) return;
