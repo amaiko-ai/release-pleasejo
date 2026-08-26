@@ -25,7 +25,20 @@ COPY package.json ./
 RUN npm install --omit=dev --no-audit --no-fund && npm cache clean --force
 COPY --from=build /app/build ./build
 
+# ON PATH, not just an ENTRYPOINT.
+#
+# An ENTRYPOINT alone is not enough and the failure is silent-ish: a CI `run:`
+# step inside a `container:` is executed by a SHELL, which bypasses the
+# entrypoint entirely. The first real deployment of this image died in two
+# seconds with `sh: release-pleasejo: not found`, having pulled and started
+# perfectly. The shebang makes the built file directly executable, so a symlink
+# is all that is required.
+RUN chmod +x /app/build/src/bin/release-pleasejo.js \
+ && ln -s /app/build/src/bin/release-pleasejo.js /usr/local/bin/release-pleasejo
+
 # Run as the node user rather than root: this process is handed a token with
 # repository write, and there is no reason for it to also be uid 0.
 USER node
-ENTRYPOINT ["node", "/app/build/src/bin/release-pleasejo.js"]
+
+# Kept so `docker run <image> release-pr` works as well as a shell `run:` step.
+ENTRYPOINT ["release-pleasejo"]
