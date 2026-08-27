@@ -4,7 +4,7 @@
 
 import {Manifest} from 'release-please';
 import {ForgejoApi} from '../forgejo-api';
-import {TESTED_UPSTREAM_VERSION} from '../scm-types';
+import {Errors, TESTED_UPSTREAM_VERSION} from '../scm-types';
 
 /**
  * CLI for release-pleasejo.
@@ -191,7 +191,42 @@ async function main(argv: string[]): Promise<number> {
         }
         return 0;
       }
-      const releases = (await manifest.createReleases()).filter(Boolean);
+      let releases;
+      try {
+        releases = (await manifest.createReleases()).filter(Boolean);
+      } catch (e) {
+        // "Everything here is already released" is SUCCESS for this command,
+        // not failure.
+        //
+        // Upstream throws DuplicateReleaseError deliberately when every
+        // candidate turned out to be a duplicate (manifest.js: `if
+        // (githubReleases.length === 0) throw duplicateReleases[0]`) -- and,
+        // importantly, only AFTER it has relabelled the pull request to
+        // `autorelease: tagged`. So the work is done; the throw is a signal,
+        // not a fault.
+        //
+        // Upstream's own CLI does not catch it, which is defensible for a
+        // command a human runs once. It is wrong for this one: the recommended
+        // workflow runs `release` unconditionally on every push to the target
+        // branch, so "already released" is the STEADY STATE. Left uncaught,
+        // every run after a release goes red, and a genuinely broken release
+        // looks exactly like a healthy one.
+        //
+        // This catches ONLY DuplicateReleaseError, which upstream raises only
+        // when nothing at all was created. A partial failure throws its own
+        // error first (`if (error) throw error`, checked before this branch),
+        // so a run that released three of five packages still fails loudly.
+        //
+        // The message matters too: Forgejo's body for this case reads
+        // `{"message":"Release has no Tag"}` (routers/api/v1/repo/release.go:277
+        // -- it is emitted when a release row already exists, and the wording
+        // is simply wrong), which is baffling to anyone reading CI output.
+        if (e instanceof Errors.DuplicateReleaseError) {
+          console.log('0 release(s) — everything is already released');
+          return 0;
+        }
+        throw e;
+      }
       console.log(`${releases.length} release(s)`);
       for (const r of releases) {
         console.log(`  ${r!.tagName}  ${r!.url}`);
