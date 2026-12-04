@@ -52,7 +52,10 @@ makes correct per-package commit attribution possible at all.
 
 ## Container image
 
-Each release is published to GitHub's registry as a multi-arch image (`linux/amd64`, `linux/arm64`):
+Releases are published to GitHub's registry as a multi-arch image (`linux/amd64`, `linux/arm64`).
+Images exist only for releases that include the publish workflow: the first release after it was merged,
+and every later one. Earlier releases (such as `v1.0.0`, which has no Dockerfile) have no image and cannot be
+recovered:
 
 ```
 ghcr.io/amaiko-ai/release-pleasejo
@@ -62,7 +65,11 @@ ghcr.io/amaiko-ai/release-pleasejo
 > first publish (package settings, "Change visibility"; this cannot be undone). Until then an anonymous
 > `docker pull` fails with an authorization error. Do not rely on the examples below before that is done.
 
-Tags: the exact version (`1.2.3`), `1.2`, `1`, and `latest`. Pin the exact version in anything you care about.
+Tags:
+
+- `1.2.3`: the exact version. Always pushed. Pin this in anything you care about.
+- `1.2`, `1` and `latest`: move only when the published tag is the repository's latest GitHub release at
+  publish time. A re-published older release gets only its exact version tag.
 
 The binary is on `PATH` and is the image's entrypoint, so both forms work.
 

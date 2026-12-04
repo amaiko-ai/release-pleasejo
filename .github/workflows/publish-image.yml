@@ -25,16 +25,23 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing release tag to publish, e.g. release-pleasejo-v1.2.3
+        description: >-
+          Existing GitHub release tag to publish, e.g. release-pleasejo-v1.2.3.
+          Only releases that include this workflow (the first release after it
+          was merged, and later) have a Dockerfile and can be published.
         required: true
         type: string
 
 permissions: {}
 
 # One publish at a time, so two runs cannot interleave their floating tags.
+# `queue: max` (documented under `concurrency` in GitHub's workflow syntax
+# reference) lets up to 100 runs wait their turn. Without it GitHub keeps ONE
+# pending run per group and cancels the older pending one, so a recovery
+# dispatch could silently drop a queued automatic publish.
 concurrency:
   group: publish-image
-  cancel-in-progress: false
+  queue: max
 
 jobs:
   publish:
@@ -56,6 +63,11 @@ jobs:
       - id: ver
         run: |
           .github/scripts/parse-release-tag.sh >> "$GITHUB_OUTPUT"
+          # A bare git tag is not a release: refuse to publish an image for it.
+          if ! gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --silent; then
+            echo "::error::no GitHub release exists for tag '$TAG'; refusing to publish" >&2
+            exit 1
+          fi
           latest="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
           if [[ "$latest" == "$TAG" ]]; then
             floating=true
