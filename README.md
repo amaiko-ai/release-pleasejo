@@ -50,6 +50,43 @@ makes correct per-package commit attribution possible at all.
 - A Forgejo or Gitea instance and an access token with repo write scope
 - `release-please` >= 17.11.2
 
+## Container image
+
+Each release is published to GitHub's registry as a multi-arch image (`linux/amd64`, `linux/arm64`):
+
+```
+ghcr.io/amaiko-ai/release-pleasejo
+```
+
+Tags: the exact version (`1.2.3`), `1.2`, `1`, and `latest`. Pin the exact version in anything you care about.
+
+The binary is on `PATH` and is the image's entrypoint, so both forms work.
+
+As a Forgejo or GitHub Actions job container:
+
+```yaml
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    container: ghcr.io/amaiko-ai/release-pleasejo:1
+    steps:
+      - run: release-pleasejo release-pr
+        env:
+          FORGEJO_HOST: ${{ github.server_url }}
+          FORGEJO_OWNER: ${{ github.repository_owner }}
+          FORGEJO_REPO: ${{ github.event.repository.name }}
+          FORGEJO_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+```
+
+With Docker:
+
+```sh
+docker run --rm \
+  -e FORGEJO_HOST=https://forge.example.com -e FORGEJO_OWNER=acme -e FORGEJO_REPO=app \
+  -e FORGEJO_TOKEN \
+  ghcr.io/amaiko-ai/release-pleasejo:1 release-pr
+```
+
 ## Upstream
 
 `Scm` is not currently exported from release-please's public API, so this package reaches it through a deep

@@ -8,6 +8,14 @@
 # OWN registry -- where 30 other packages already live and the DinD runner is
 # already wired with registryAuth for this org -- adds no credential at all.
 #
+# ALSO PUBLISHED PUBLICLY. Each release of this (public, GitHub-hosted)
+# repository is built from this same file and pushed to
+# ghcr.io/amaiko-ai/release-pleasejo by .github/workflows/release-please.yml,
+# for linux/amd64 and linux/arm64. Anyone can pull it, so nothing in here may
+# assume the Forgejo registry or contain anything private. The OCI labels
+# (source, licenses, revision, version) are added by that workflow at build
+# time, not here.
+#
 # WHY pnpm WITH A FROZEN LOCKFILE. This used to run `npm install` against
 # package.json alone, which resolved `release-please@^17.11.2` afresh on every
 # build. Once upstream shipped 17.12.0 the image silently picked it up, though

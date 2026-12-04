@@ -9,20 +9,87 @@ name: release-please
 # ever diverge, the divergence shows up as a diff between this repo's releases
 # and the ones release-pleasejo cuts elsewhere, rather than being hidden by
 # both sides running the same code.
+#
+# The container image is published from THIS workflow, not from a separate
+# `on: release` / `on: push: tags` one. release-please-action creates the tag
+# and the release with GITHUB_TOKEN, and events caused by GITHUB_TOKEN do not
+# start other workflows (the exceptions being workflow_dispatch and
+# repository_dispatch):
+# https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow
+# A separate workflow would simply never run. Hanging a job off the step
+# outputs avoids needing a PAT or a GitHub App token for that.
 
 on:
   push:
     branches: [main]
 
-permissions:
-  contents: write
-  pull-requests: write
+# Nothing by default; each job asks for exactly what it uses.
+permissions: {}
 
 jobs:
   release-please:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+      version: ${{ steps.release.outputs.version }}
+      sha: ${{ steps.release.outputs.sha }}
     steps:
-      - uses: googleapis/release-please-action@v4
+      - id: release
+        uses: googleapis/release-please-action@v4
         with:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
+
+  # Runs only on the push that merges a release PR. On every other push to main
+  # release_created is not 'true' and this job is skipped.
+  publish-image:
+    needs: release-please
+    if: needs.release-please.outputs.release_created == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/amaiko-ai/release-pleasejo
+    steps:
+      # The commit the release was tagged at, not whatever main has moved to.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.release-please.outputs.sha }}
+      # linux/arm64 is built under QEMU emulation: slow (minutes), but this job
+      # only runs on a release, and the image is pure JavaScript.
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          # No automatic `latest`, no ref-derived tags: this runs on a branch
+          # push, so tags are built explicitly from the release version.
+          flavor: latest=false
+          tags: |
+            type=semver,pattern={{version}},value=${{ needs.release-please.outputs.version }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.release-please.outputs.version }}
+            type=semver,pattern={{major}},value=${{ needs.release-please.outputs.version }}
+            type=raw,value=latest
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.licenses=Apache-2.0
+            org.opencontainers.image.revision=${{ needs.release-please.outputs.sha }}
+            org.opencontainers.image.version=${{ needs.release-please.outputs.version }}
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
