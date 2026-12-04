@@ -8,13 +8,22 @@
 # OWN registry -- where 30 other packages already live and the DinD runner is
 # already wired with registryAuth for this org -- adds no credential at all.
 #
-# ALSO PUBLISHED PUBLICLY. Each release of this (public, GitHub-hosted)
+# ALSO PUBLISHED TO GHCR. Each release of this (public, GitHub-hosted)
 # repository is built from this same file and pushed to
-# ghcr.io/amaiko-ai/release-pleasejo by .github/workflows/release-please.yml,
-# for linux/amd64 and linux/arm64. Anyone can pull it, so nothing in here may
+# ghcr.io/amaiko-ai/release-pleasejo by .github/workflows/publish-image.yml,
+# for linux/amd64 and linux/arm64. A new GHCR package starts PRIVATE: it is
+# only anonymously pullable after an org admin sets it to Public once, so do
+# not assume it is. Treat the contents as public anyway: nothing in here may
 # assume the Forgejo registry or contain anything private. The OCI labels
 # (source, licenses, revision, version) are added by that workflow at build
 # time, not here.
+#
+# WHY THE BUILD STAGE IS PINNED TO $BUILDPLATFORM. tsc (TypeScript 7) is a
+# native binary; under QEMU emulation it would be slow and is one more thing
+# that can break only on arm64. The compiled JavaScript is architecture
+# independent, so it is compiled once, natively, on the builder's own
+# platform. Only the production `pnpm install` and the runtime stage run per
+# target platform.
 #
 # WHY pnpm WITH A FROZEN LOCKFILE. This used to run `npm install` against
 # package.json alone, which resolved `release-please@^17.11.2` afresh on every
@@ -48,7 +57,7 @@ RUN npm install --global --no-audit --no-fund pnpm@${PNPM_VERSION}
 COPY package.json pnpm-lock.yaml ./
 RUN pnpm install --frozen-lockfile --prod
 
-FROM ${NODE_IMAGE} AS build
+FROM --platform=$BUILDPLATFORM ${NODE_IMAGE} AS build
 ARG PNPM_VERSION
 WORKDIR /app
 RUN npm install --global --no-audit --no-fund pnpm@${PNPM_VERSION}

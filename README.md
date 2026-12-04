@@ -58,11 +58,16 @@ Each release is published to GitHub's registry as a multi-arch image (`linux/amd
 ghcr.io/amaiko-ai/release-pleasejo
 ```
 
+> **Visibility.** A new GHCR package is **private** until an org admin sets it to Public once, after the
+> first publish (package settings, "Change visibility"; this cannot be undone). Until then an anonymous
+> `docker pull` fails with an authorization error. Do not rely on the examples below before that is done.
+
 Tags: the exact version (`1.2.3`), `1.2`, `1`, and `latest`. Pin the exact version in anything you care about.
 
 The binary is on `PATH` and is the image's entrypoint, so both forms work.
 
-As a Forgejo or GitHub Actions job container:
+As a job container on Forgejo Actions (`github.server_url` is the Forgejo host there; on GitHub Actions it
+is GitHub, so set `FORGEJO_HOST`, `FORGEJO_OWNER` and `FORGEJO_REPO` explicitly instead):
 
 ```yaml
 jobs:
