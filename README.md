@@ -54,7 +54,7 @@ makes correct per-package commit attribution possible at all.
 
 Releases are published to GitHub's registry as a multi-arch image (`linux/amd64`, `linux/arm64`).
 Images exist only for releases that include the publish workflow: the first release after it was merged,
-and every later one. Earlier releases (such as `v1.0.0`, which has no Dockerfile) have no image and cannot be
+and every later one. Earlier releases (such as release 1.0.0, tag `release-pleasejo-v1.0.0`, which has no Dockerfile) have no image and cannot be
 recovered:
 
 ```
