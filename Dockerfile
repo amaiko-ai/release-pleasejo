@@ -32,7 +32,7 @@ ARG NODE_IMAGE=node:26-alpine
 ARG PNPM_VERSION=12.26.0
 
 # Production dependencies only. Kept as its own stage so the final image never
-# contains pnpm or the dev toolchain.
+# contains pnpm or this project's devDependencies.
 FROM ${NODE_IMAGE} AS deps
 ARG PNPM_VERSION
 WORKDIR /app
