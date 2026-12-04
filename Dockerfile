@@ -3,26 +3,58 @@
 # WHY AN IMAGE AND NOT `npm install` IN THE WORKFLOW. The runner that consumes
 # this lives on a forge that deliberately holds exactly one secret and no
 # external credentials. Fetching the source at job time would mean putting a
-# GitHub token there (the repository is private), and installing from npmjs
-# would mean publishing publicly. Shipping a container to the forge's OWN
-# registry -- where 30 other packages already live and the DinD runner is
+# GitHub token there, or cloning anonymously on every job, and installing from
+# npmjs would mean publishing the package. Shipping a container to the forge's
+# OWN registry -- where 30 other packages already live and the DinD runner is
 # already wired with registryAuth for this org -- adds no credential at all.
+#
+# WHY pnpm WITH A FROZEN LOCKFILE. This used to run `npm install` against
+# package.json alone, which resolved `release-please@^17.11.2` afresh on every
+# build. Once upstream shipped 17.12.0 the image silently picked it up, though
+# this package is only tested against the version in TESTED_UPSTREAM_VERSION
+# (src/scm-types.ts). The same unlocked install also crashed outright on
+# node:22-alpine (npm 10.9.x: "Cannot read properties of null (reading
+# 'edgesOut')", issue #2). pnpm-lock.yaml is committed, so install from it and
+# fail loudly if it and package.json disagree.
+#
+# WHY node:26. It is the Active LTS (22 is in maintenance). `engines.node`
+# stays >=22 because the code runs there; CI builds and tests on both.
+#
+# WHY npm INSTALLS pnpm. node:25 and later no longer bundle corepack, so
+# `corepack enable` is not available here. Keep the pinned version in step with
+# the `version:` of pnpm/action-setup in .github/workflows/ci.yml.
+#
+# No `packageManager` field in package.json on purpose: pnpm 12 then records
+# itself in pnpm-lock.yaml (a second document, ~180 lines of its own binaries)
+# and refuses a frozen install until that is committed.
 
-FROM node:22-alpine AS build
+ARG NODE_IMAGE=node:26-alpine
+ARG PNPM_VERSION=12.26.0
+
+# Production dependencies only. Kept as its own stage so the final image never
+# contains pnpm or this project's devDependencies.
+FROM ${NODE_IMAGE} AS deps
+ARG PNPM_VERSION
 WORKDIR /app
-COPY package.json ./
-# No lockfile is committed yet, so this resolves within the declared ranges.
-# Pin a lockfile before this image is anything but internal.
-RUN npm install --no-audit --no-fund
+RUN npm install --global --no-audit --no-fund pnpm@${PNPM_VERSION}
+COPY package.json pnpm-lock.yaml ./
+RUN pnpm install --frozen-lockfile --prod
+
+FROM ${NODE_IMAGE} AS build
+ARG PNPM_VERSION
+WORKDIR /app
+RUN npm install --global --no-audit --no-fund pnpm@${PNPM_VERSION}
+COPY package.json pnpm-lock.yaml ./
+RUN pnpm install --frozen-lockfile
 COPY tsconfig.json ./
 COPY src ./src
-RUN npx tsc -p tsconfig.json
+RUN pnpm run build
 
-FROM node:22-alpine
+FROM ${NODE_IMAGE}
 WORKDIR /app
 ENV NODE_ENV=production
 COPY package.json ./
-RUN npm install --omit=dev --no-audit --no-fund && npm cache clean --force
+COPY --from=deps /app/node_modules ./node_modules
 COPY --from=build /app/build ./build
 
 # ON PATH, not just an ENTRYPOINT.
