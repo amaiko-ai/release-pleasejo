@@ -35,6 +35,21 @@ jobs:
       # none. Remove the flag when the first one lands so deletion is caught.
       - run: pnpm test --passWithNoTests
 
+  # publish-image.yml rejects any tag that does not match this format, and a
+  # wrong regex there only shows up at release time. Run the same script on the
+  # newest real tag so that cannot go unnoticed.
+  release-tag-format:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+      - run: |
+          TAG="$(git describe --tags --abbrev=0)"
+          echo "newest release tag: $TAG"
+          TAG="$TAG" .github/scripts/parse-release-tag.sh
+
   image:
     runs-on: ubuntu-latest
     steps:

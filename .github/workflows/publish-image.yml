@@ -19,13 +19,13 @@ on:
   workflow_call:
     inputs:
       tag:
-        description: Release tag to publish, e.g. v1.2.3
+        description: Release tag to publish, e.g. release-pleasejo-v1.2.3
         required: true
         type: string
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing release tag to publish, e.g. v1.2.3
+        description: Existing release tag to publish, e.g. release-pleasejo-v1.2.3
         required: true
         type: string
 
@@ -47,16 +47,15 @@ jobs:
       TAG: ${{ inputs.tag }}
       GH_TOKEN: ${{ github.token }}
     steps:
-      # The input reaches a ref and a shell, so it is checked before anything
-      # uses it. Stable releases only: release-please tags are vX.Y.Z.
+      # Checked out first only to get the validation script, at the ref this
+      # workflow itself runs from. The tag is checked out below, after the
+      # input has been validated: it reaches a ref and a shell.
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - id: ver
         run: |
-          if [[ ! "$TAG" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
-            echo "::error::tag '$TAG' is not of the form vX.Y.Z"
-            exit 1
-          fi
-          major="${BASH_REMATCH[1]}"
-          minor="${BASH_REMATCH[2]}"
+          .github/scripts/parse-release-tag.sh >> "$GITHUB_OUTPUT"
           latest="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
           if [[ "$latest" == "$TAG" ]]; then
             floating=true
@@ -64,12 +63,7 @@ jobs:
             floating=false
             echo "::notice::$TAG is not the latest release ($latest); pushing the exact version tag only"
           fi
-          {
-            echo "version=${TAG#v}"
-            echo "minor_tag=$major.$minor"
-            echo "major_tag=$major"
-            echo "floating=$floating"
-          } >> "$GITHUB_OUTPUT"
+          echo "floating=$floating" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v7
         with:
           ref: refs/tags/${{ inputs.tag }}
