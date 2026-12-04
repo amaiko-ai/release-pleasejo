@@ -1,6 +1,6 @@
 {
   "name": "release-pleasejo",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "release-please for Forgejo and Gitea. Not a fork - a second implementation of release-please's Scm interface, so every strategy, plugin and updater comes from upstream.",
   "license": "Apache-2.0",
   "repository": {
