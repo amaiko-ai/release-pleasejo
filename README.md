@@ -50,6 +50,55 @@ makes correct per-package commit attribution possible at all.
 - A Forgejo or Gitea instance and an access token with repo write scope
 - `release-please` >= 17.11.2
 
+## Container image
+
+Releases are published to GitHub's registry as a multi-arch image (`linux/amd64`, `linux/arm64`).
+Images exist only for releases that include the publish workflow: the first release after it was merged,
+and every later one. Earlier releases (such as release 1.0.0, tag `release-pleasejo-v1.0.0`, which has no Dockerfile) have no image and cannot be
+recovered:
+
+```
+ghcr.io/amaiko-ai/release-pleasejo
+```
+
+> **Visibility.** A new GHCR package is **private** until an org admin sets it to Public once, after the
+> first publish (package settings, "Change visibility"; this cannot be undone). Until then an anonymous
+> `docker pull` fails with an authorization error. Do not rely on the examples below before that is done.
+
+Tags:
+
+- `1.2.3`: the exact version. Always pushed. Pin this in anything you care about.
+- `1.2`, `1` and `latest`: move only when the published tag is the repository's latest GitHub release at
+  publish time. A re-published older release gets only its exact version tag.
+
+The binary is on `PATH` and is the image's entrypoint, so both forms work.
+
+As a job container on Forgejo Actions (`github.server_url` is the Forgejo host there; on GitHub Actions it
+is GitHub, so set `FORGEJO_HOST`, `FORGEJO_OWNER` and `FORGEJO_REPO` explicitly instead):
+
+```yaml
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    container: ghcr.io/amaiko-ai/release-pleasejo:1
+    steps:
+      - run: release-pleasejo release-pr
+        env:
+          FORGEJO_HOST: ${{ github.server_url }}
+          FORGEJO_OWNER: ${{ github.repository_owner }}
+          FORGEJO_REPO: ${{ github.event.repository.name }}
+          FORGEJO_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+```
+
+With Docker:
+
+```sh
+docker run --rm \
+  -e FORGEJO_HOST=https://forge.example.com -e FORGEJO_OWNER=acme -e FORGEJO_REPO=app \
+  -e FORGEJO_TOKEN \
+  ghcr.io/amaiko-ai/release-pleasejo:1 release-pr
+```
+
 ## Upstream
 
 `Scm` is not currently exported from release-please's public API, so this package reaches it through a deep

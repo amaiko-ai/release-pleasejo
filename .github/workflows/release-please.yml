@@ -9,20 +9,48 @@ name: release-please
 # ever diverge, the divergence shows up as a diff between this repo's releases
 # and the ones release-pleasejo cuts elsewhere, rather than being hidden by
 # both sides running the same code.
+#
+# The container image is published from THIS workflow, not from a separate
+# `on: release` / `on: push: tags` one. release-please-action creates the tag
+# and the release with GITHUB_TOKEN, and events caused by GITHUB_TOKEN do not
+# start other workflows (the exceptions being workflow_dispatch and
+# repository_dispatch):
+# https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow
+# A separate workflow would simply never run. Hanging a job off the step
+# outputs avoids needing a PAT or a GitHub App token for that.
 
 on:
   push:
     branches: [main]
 
-permissions:
-  contents: write
-  pull-requests: write
+# Nothing by default; each job asks for exactly what it uses.
+permissions: {}
 
 jobs:
   release-please:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
     steps:
-      - uses: googleapis/release-please-action@v4
+      - id: release
+        uses: googleapis/release-please-action@v4
         with:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
+
+  # Runs when release-please created a release on this push (normally the merge
+  # of a release PR). Building and pushing live in publish-image.yml, which can
+  # also be dispatched by hand for an existing tag.
+  publish-image:
+    needs: release-please
+    if: needs.release-please.outputs.release_created == 'true'
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/publish-image.yml
+    with:
+      tag: ${{ needs.release-please.outputs.tag_name }}
